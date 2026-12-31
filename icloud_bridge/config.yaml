@@ -1,0 +1,27 @@
+name: iCloud Bridge
+version: "0.1.0"
+slug: icloud_bridge
+description: Lets Claude read your iCloud Mail and manage your iCloud Calendar, from your own Home Assistant
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:email-lock
+panel_title: iCloud Bridge
+tmpfs: true
+timeout: 20
+options:
+  apple_id: ""
+  app_password: ""
+  allow_calendar_changes: true
+  only_claude_addresses: true
+schema:
+  apple_id: str
+  app_password: password
+  default_calendar: str?
+  mail_username: str?
+  allow_calendar_changes: bool
+  only_claude_addresses: bool
