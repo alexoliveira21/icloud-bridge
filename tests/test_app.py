@@ -172,7 +172,8 @@ def test_first_setup_from_start_to_connected(rig):
                 async with Client(streamable_http_client(f"https://{HOST}/mcp", http_client=http)) as claude:
                     tools = {t.name: t for t in (await claude.list_tools()).tools}
                     assert set(tools) == {"list_mail_folders", "search_mail", "read_mail", "list_calendars", "list_events",
-                                          "get_event", "create_event", "update_event", "delete_event"}
+                                          "get_event", "create_event", "update_event", "delete_event", "write_email",
+                                          "written_email_status"}
                     assert tools["search_mail"].annotations.read_only_hint and tools["delete_event"].annotations.destructive_hint
                     result = await claude.call_tool("search_mail", {})
                     assert result.is_error and "Add your Apple Account email" in result.content[0].text
@@ -184,6 +185,47 @@ def test_first_setup_from_start_to_connected(rig):
             async with through_the_tunnel(rig, "160.79.105.1") as http:
                 reply = await http.post(f"https://{HOST}/mcp", headers={"authorization": f"Bearer {store.tokens.access_token}"}, json={})
                 assert reply.status_code == 401
+
+    asyncio.run(go())
+
+
+def test_waiting_mail_on_the_home_assistant_page(rig, tmp_path):
+    (tmp_path / "two").mkdir()
+    rig = Rig(tmp_path / "two", apple_id="sam@icloud.com", app_password="abcd-efgh-ijkl-mnop")
+    rig.stage("ok")
+    sent = []
+
+    async def no_check():
+        pass
+
+    rig.app.check = no_check  # these settings must not be tried on Apple's servers
+    rig.app.sender.send = lambda *mail: sent.append(mail)
+    rig.app.mail.in_sent = lambda message_id: True
+
+    async def go():
+        async with rig.running():
+            await rig.see("No mail is waiting")
+            draft = await rig.app.outbox.add(["ann@example.com"], "Lunch <b>", "Shall we?")
+            address = f"https://{HOST}/outbox/{draft.id}"
+            page = await rig.see(address)
+            assert "Lunch &lt;b&gt;" in page and "ann@example.com" in page
+            await rig.press("trust-code")
+            code = re.search(r'class="code">([A-Z0-9-]+)<', (await rig.page.get("/")).text)[1]
+            assert not rig.app.pairing.active  # a different code from the one that connects Claude
+            async with through_the_tunnel(rig, "203.0.113.5") as phone:
+                assert "Trust this browser?" in (await phone.get(address)).text
+                page = await phone.post(f"https://{HOST}/trust", data={"code": code, "next": draft.id}, follow_redirects=True)
+                key = re.search(r'name="key" value="([^"]+)"', page.text)[1]
+                await phone.post(address, data={"key": key, "do": "send"})
+            await rig.see("No mail is waiting")
+            assert len(sent) == 1 and draft.state == "sent"
+            page = await rig.see("A browser is trusted since")
+            await rig.press("untrust", re.search(r'action="untrust">.*?name="value" value="([0-9a-f]{16})"', page)[1])
+            assert not rig.app.outbox.browsers
+            other = await rig.app.outbox.add(["ann@example.com"], "Hi", "Text")
+            rig.app.store.grants["ab"] = {"created": 0, "seen": 0}
+            rig.app.disconnect("ab")
+            assert other.state == "declined"
 
     asyncio.run(go())
 

@@ -12,10 +12,16 @@ configuration:
     description: The calendar that new events go on when Claude does not name one. Spell it as in the Calendar app.
   mail_username:
     name: iCloud Mail address
-    description: Only needed if it differs from your Apple Account email.
+    description: Your full iCloud address. Only needed if it differs from your Apple Account email. Emails go out from it.
   allow_calendar_changes:
     name: Let Claude change calendars
-    description: Turn this off to make calendars read-only. Mail is always read-only.
+    description: Turn this off to make calendars read-only.
+  allow_email_writing:
+    name: Let Claude write emails
+    description: Each one waits until you press Send on its page. Turn this off to remove writing altogether.
+  daily_send_limit:
+    name: Most emails in 24 hours
+    description: Once this many were sent, sending stops until the oldest is 24 hours old.
   only_claude_addresses:
     name: Accept only Claude's servers
     description: Turns away callers that are not at the network addresses Anthropic publishes. Leave this on.

@@ -20,7 +20,14 @@ class Settings:
     default_calendar: str = ""
     allow_calendar_changes: bool = True
     only_claude_addresses: bool = True
+    allow_email_writing: bool = True
+    daily_send_limit: int = 20
     zone: ZoneInfo = ZoneInfo("UTC")
+
+    @property
+    def mail_address(self) -> str:
+        """The full address that mail goes out from."""
+        return self.mail_username or self.apple_id
 
     @property
     def problem(self) -> str | None:
@@ -43,6 +50,13 @@ def _zone(name: str | None) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
+def _limit(value) -> int:
+    try:
+        return max(1, min(int(value), 100))
+    except (TypeError, ValueError):
+        return 20
+
+
 def load(raw: str) -> Settings:
     try:
         data = json.loads(raw)
@@ -55,5 +69,7 @@ def load(raw: str) -> Settings:
         default_calendar=str(data.get("default_calendar") or "").strip(),
         allow_calendar_changes=bool(data.get("allow_calendar_changes", True)),
         only_claude_addresses=bool(data.get("only_claude_addresses", True)),
+        allow_email_writing=bool(data.get("allow_email_writing", True)),
+        daily_send_limit=_limit(data.get("daily_send_limit")),
         zone=_zone(os.environ.get("TZ")),
     )

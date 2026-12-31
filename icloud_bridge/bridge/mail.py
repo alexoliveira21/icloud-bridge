@@ -1,7 +1,8 @@
-"""Read-only iCloud Mail over IMAP.
+"""iCloud Mail over IMAP.
 
 Folders are opened with EXAMINE and messages are fetched with BODY.PEEK, so looking never marks mail as read
-and nothing here can send, move or delete it.
+and nothing here can send, move or delete it. The one thing that writes is `append`, which puts a mail the owner
+decided about into their drafts or sent folder.
 """
 
 import base64
@@ -37,6 +38,11 @@ LONG_PREVIEW_BYTES = 64_000  # for mail whose styling fills the first part
 PREVIEW_ENOUGH = 40
 WHOLE_MESSAGE_LIMIT = 4_000_000
 LOGIN_COOLDOWN = 600
+MESSAGE_ID = re.compile(r"<[!-;=?-~]{3,250}>")
+OWN_FOLDERS = {  # what append may write to: the flag that marks the folder, then the names it usually has
+    "drafts": ("\\drafts", ("drafts",)),
+    "sent": ("\\sent", ("sent messages", "sent")),
+}
 SKIPPED_BY_ALL = ("trash", "deleted messages", "junk", "spam", "drafts")
 
 imaplib._MAXLINE = 10_000_000  # long search results come back on one line
@@ -306,6 +312,9 @@ class Mail:
     # Folders
 
     def _folder_names(self, conn) -> list[str]:
+        return [name for _, name in self._folder_list(conn)]
+
+    def _folder_list(self, conn) -> list[tuple[str, str]]:
         names = []
         for line in self._ok(conn.list()):
             if isinstance(line, tuple):  # a name sent as a literal
@@ -317,7 +326,7 @@ class Mail:
             else:
                 continue
             if "\\noselect" not in flags.lower():
-                names.append(_utf7_decode(name))
+                names.append((flags.lower(), _utf7_decode(name)))
         return names
 
     def _open(self, conn, folder: str) -> tuple[str, int]:
@@ -477,18 +486,22 @@ class Mail:
 
     # Read
 
-    def read(self, mail_id: str, offset: int = 0, max_chars: int = 20_000, links: bool = False) -> dict:
+    def _open_mail(self, conn, mail_id: str) -> tuple[str, int]:
+        """Open the folder that a mail id from search belongs to."""
         try:
             validity, uid, folder = mail_id.split(".", 2)
             folder = base64.urlsafe_b64decode(folder + "=" * (-len(folder) % 4)).decode()
             validity, uid = int(validity), int(uid)
         except ValueError as exc:
             raise BridgeError("That is not a mail id. Use an id from search_mail.") from exc
+        name, now = self._open(conn, folder)
+        if now != validity:
+            raise BridgeError("That mail id is out of date. Search again.")
+        return name, uid
 
+    def read(self, mail_id: str, offset: int = 0, max_chars: int = 20_000, links: bool = False) -> dict:
         def work(conn):
-            name, now = self._open(conn, folder)
-            if now != validity:
-                raise BridgeError("That mail id is out of date. Search again.")
+            name, uid = self._open_mail(conn, mail_id)
             data = self._ok(conn.uid("FETCH", str(uid), "(UID FLAGS INTERNALDATE RFC822.SIZE)"))
             info = next((x if isinstance(x, bytes) else x[0] for x in data if x), None)
             if not info:
@@ -521,6 +534,61 @@ class Mail:
         if links:
             result["links"] = found[:100]
         return result
+
+    # Writing: called only once the owner has decided about a mail, except `thread`, which reads
+
+    def thread(self, mail_id: str) -> dict[str, str]:
+        """What a reply needs so that mail programs show it under the mail it answers."""
+
+        def work(conn):
+            _, uid = self._open_mail(conn, mail_id)
+            fields = "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES FROM SUBJECT)]"
+            return self._ok(conn.uid("FETCH", str(uid), f"(UID {fields})"))
+
+        raw = next((x[1] for x in self._run(work) if isinstance(x, tuple)), b"")
+        old = email.message_from_bytes(raw, policy=email.policy.compat32)  # ids as written, without interpretation
+        ids = {k: MESSAGE_ID.findall(str(old.get(k) or "")) for k in ("Message-ID", "References")}
+        if not ids["Message-ID"]:
+            raise BridgeError("That mail has no usable id, so a reply cannot be tied to it. Write it without reply_to_id.")
+        shown = email.message_from_bytes(raw, policy=email.policy.default)
+        return {
+            "message_id": ids["Message-ID"][0],
+            "references": " ".join(ids["References"][-10:]),
+            "from": _header(shown, "From"),
+            "subject": _header(shown, "Subject"),
+        }
+
+    def _own_folder(self, conn, kind: str) -> str:
+        mark, usual = OWN_FOLDERS[kind]
+        found = self._folder_list(conn)
+        by_name = {name.lower(): name for _, name in found}
+        name = next((n for flags, n in found if mark in flags.strip("()").split()), None)
+        name = name or next((by_name[n] for n in usual if n in by_name), None)
+        if name is None:
+            raise BridgeError(f"There is no {kind} folder in iCloud Mail.")
+        return name
+
+    def append(self, kind: str, message: bytes) -> None:
+        """Put a finished mail in the "drafts" or "sent" folder."""
+
+        def work(conn):
+            conn.noop()  # finds a stale connection now, while trying again is still harmless
+            folder = _quote(_utf7_encode(self._own_folder(conn, kind)))
+            flags = "(\\Draft \\Seen)" if kind == "drafts" else "(\\Seen)"
+            try:
+                self._ok(conn.append(folder, flags, imaplib.Time2Internaldate(time.time()), message))
+            except (imaplib.IMAP4.abort, OSError) as exc:  # trying again could store it twice
+                self._drop()
+                raise BridgeError(f"The connection broke while saving. Look in the {kind} folder first.") from exc
+
+        self._run(work)
+
+    def in_sent(self, message_id: str) -> bool:
+        def work(conn):
+            self._open(conn, self._own_folder(conn, "sent"))
+            return bool(self._find(conn, ["HEADER", "MESSAGE-ID", _quote(message_id)], None))
+
+        return self._run(work)
 
     def check(self) -> None:
         """Raises if iCloud Mail does not work with these settings."""
