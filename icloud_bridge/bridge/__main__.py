@@ -15,6 +15,8 @@ from . import BridgeError, config, panel, public, tools
 from .caldav import Calendars
 from .mail import Mail
 from .oauth import Pairing, Provider
+from .outbox import Outbox
+from .smtp import Sender
 from .store import Store
 from .tunnel import Tunnel
 
@@ -65,13 +67,15 @@ class App:
         self.health = panel.Health()
         self.mail = Mail(settings)
         self.calendars = Calendars(settings)
+        self.sender = Sender(settings)
+        self.outbox = Outbox(settings, self.store, self.mail, self.sender) if settings.allow_email_writing else None
 
     async def check(self) -> None:
         if self.settings.problem or self.health.busy:
             return
         self.health.busy = True
         self.health.fine.clear()
-        self.health.mail = self.health.calendar = None
+        self.health.mail = self.health.calendar = self.health.sending = None
 
         async def mail() -> None:
             self.mail.refused_until = 0.0
@@ -83,7 +87,13 @@ class App:
             self.health.calendar = f"{count} calendars"
             self.health.fine.add("calendar")
 
-        for name, test in (("mail", mail), ("calendar", calendar)):
+        async def sending() -> None:  # signs in and out again, and sends nothing
+            self.sender.refused_until = 0.0
+            await anyio.to_thread.run_sync(self.sender.check)
+            self.health.fine.add("sending")
+
+        tests = [("mail", mail), ("calendar", calendar)] + ([("sending", sending)] if self.outbox else [])
+        for name, test in tests:
             try:
                 await test()
                 log.info("Apple %s: works.", name)
@@ -103,6 +113,9 @@ class App:
         if grant_id in self.store.grants:
             del self.store.grants[grant_id]
             self.store.save()
+            if self.outbox:  # what that connection wrote goes with it
+                for draft in self.outbox.waiting():
+                    self.outbox.decline(draft)
             log.info("A connection to Claude was removed.")
 
     async def serve_public(self) -> None:
@@ -120,10 +133,11 @@ class App:
                         server.should_exit = True
                         await task
                     host = current
-                    provider = Provider(self.store, self.pairing, f"https://{host}")
+                    url = f"https://{host}"
+                    provider = Provider(self.store, self.pairing, url)
                     app = public.build(
-                        lambda s: tools.register(s, self.settings, self.mail, self.calendars),
-                        provider, self.settings.only_claude_addresses,
+                        lambda s, url=url: tools.register(s, self.settings, self.mail, self.calendars, self.outbox, url),
+                        provider, self.settings.only_claude_addresses, self.outbox,
                     )
                     server = _server(app, host=self.door[0], port=self.door[1])
                     task = asyncio.create_task(server.serve())
@@ -138,7 +152,8 @@ class App:
 
     async def run(self, panel_port: int = 8099) -> None:
         page = panel.build(
-            self.settings, self.store, self.pairing, self.tunnel, self.health, self.check_soon, self.disconnect
+            self.settings, self.store, self.pairing, self.tunnel, self.health, self.check_soon, self.disconnect,
+            self.outbox,
         )
         await self.check_soon()
         inside = _server(page, host="0.0.0.0", port=panel_port)
@@ -152,6 +167,8 @@ class App:
         for job in jobs[1:]:
             job.cancel()
         await asyncio.wait(jobs, timeout=8)
+        if self.outbox:
+            await self.outbox.settle()
         if stopper not in done:
             failed = next(job for job in jobs if job in done)
             error = None if failed.cancelled() else failed.exception()

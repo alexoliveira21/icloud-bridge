@@ -1,6 +1,6 @@
-"""iCloud Bridge: read iCloud Mail and manage iCloud Calendar from Claude."""
+"""iCloud Bridge: read iCloud Mail, write emails that wait for approval, and manage iCloud Calendar from Claude."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class BridgeError(Exception):

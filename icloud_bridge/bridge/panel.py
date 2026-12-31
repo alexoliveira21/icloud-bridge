@@ -20,7 +20,9 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .config import Settings
+from .approve import reveal
 from .oauth import Pairing
+from .outbox import Outbox
 from .store import Store
 from .tunnel import Tunnel
 
@@ -51,6 +53,7 @@ class Health:
 
     mail: str | None = None
     calendar: str | None = None
+    sending: str | None = None
     busy: bool = False
     fine: set[str] = field(default_factory=set)
 
@@ -78,6 +81,7 @@ class OnlyHomeAssistant:
 def build(
     settings: Settings, store: Store, pairing: Pairing, tunnel: Tunnel, health: Health,
     recheck: Callable[[], Awaitable[None]], disconnect: Callable[[str | None], None],
+    outbox: Outbox | None = None,
 ) -> ASGIApp:
     form_key = secrets.token_urlsafe(24)
     e = html.escape
@@ -95,12 +99,13 @@ def build(
         out = "<section><h2>1. Apple</h2>"
         if settings.problem:
             return out + f'<p class="bad">{e(settings.problem)}</p></section>'
-        for name, result in (("mail", health.mail), ("calendar", health.calendar)):
+        rows = [("mail", health.mail), ("calendar", health.calendar)] + ([("sending", health.sending)] if outbox else [])
+        for name, result in rows:
             if name in health.fine:
                 out += f'<p class="ok">✓ {name.capitalize()} works{e(": " + result if result else "")}</p>'
             else:
                 out += f'<p class="{"bad" if result else ""}">{name.capitalize()}: {e(result or "checking…")}</p>'
-        if len(health.fine) < 2 and not health.busy:
+        if len(health.fine) < len(rows) and not health.busy:
             out += button("check", "Check again")
         return out + "</section>"
 
@@ -138,12 +143,35 @@ def build(
         out += "<p>In Claude, add a custom connector with this address:</p>"
         out += f'<input id="address" readonly value="{e(address, quote=True)}"><button data-copy="address">Copy address</button>'
         if pairing.active:
-            code = pairing.code or ""
-            minutes = max(1, int((pairing.expires - time.time()) // 60))
-            out += f'<p>When Claude asks, type this code. It works once, for {minutes} more minutes.</p>'
-            out += f'<p class="code">{e(code[:4])}-{e(code[4:])}</p>' + button("cancel", "Cancel this code")
+            out += "<p>When Claude asks, type this code.</p>" + show_code(pairing, "cancel")
         else:
             out += "<p>Claude will ask for a one-time code:</p>" + button("code", "Get a code", "go")
+        return out + "</section>"
+
+    def show_code(code: Pairing, action: str) -> str:
+        text, minutes = code.code or "", max(1, int((code.expires - time.time()) // 60))
+        return (
+            f'<p>It works once, for {minutes} more minutes.</p><p class="code">{e(text[:4])}-{e(text[4:])}</p>'
+            + button(action, "Cancel this code")
+        )
+
+    def writing() -> str:
+        if not outbox or tunnel.state.stage != "ready":
+            return ""
+        out = "<section><h2>4. Emails Claude writes</h2><p>Nothing is sent until you press Send on its page.</p>"
+        waiting = outbox.waiting()
+        for draft in waiting:
+            out += f"<p><b><bdi>{reveal(draft.subject)[0]}</bdi></b><br>To {e(', '.join(draft.to + draft.cc))}, {_ago(draft.created)}</p>"
+            out += link(f"https://{tunnel.state.host}/outbox/{draft.id}", "Read and decide")
+        if not waiting:
+            out += '<p class="dim">No mail is waiting for you.</p>'
+        if outbox.pairing.active:
+            out += "<p>Type this code on the approval page, in the browser you want to trust.</p>" + show_code(outbox.pairing, "trust-cancel")
+        else:
+            out += button("trust-code", "Trust a browser")
+        for key, browser in outbox.browsers.items():
+            since, until = (dt.datetime.fromtimestamp(browser[k], settings.zone).strftime("%b %-d, %Y") for k in ("created", "exp"))
+            out += f'<p class="dim">A browser is trusted since {since}, until {until}.</p>' + button("untrust", "Stop trusting it", value=key[:16])
         return out + "</section>"
 
     def connected() -> str:
@@ -156,10 +184,10 @@ def build(
         return out + '<p class="dim">Disconnecting works at once. Stopping the app closes its web address too.</p></section>'
 
     async def home(request: Request) -> Response:
-        waiting = tunnel.state.stage != "ready" or health.busy or pairing.active
+        waiting = tunnel.state.stage != "ready" or health.busy or pairing.active or bool(outbox and outbox.pairing.active)
         refresh = '<meta http-equiv="refresh" content="6">' if waiting else ""
         return HTMLResponse(
-            PAGE.format(refresh=refresh, body=apple() + tailscale() + claude() + connected()),
+            PAGE.format(refresh=refresh, body=apple() + tailscale() + claude() + writing() + connected()),
             headers={
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
@@ -179,11 +207,18 @@ def build(
             log.info("A one-time code was made on the Home Assistant page.")
         elif action == "cancel":
             pairing.close()
+        elif action == "trust-code" and outbox and tunnel.state.stage == "ready":
+            outbox.pairing.open()
+            log.info("A code to trust a browser was made on the Home Assistant page.")
+        elif action == "trust-cancel" and outbox:
+            outbox.pairing.close()
+        elif action == "untrust" and outbox:
+            outbox.untrust(value)
         elif action == "disconnect":
             disconnect(value)
         elif action == "check":
             await recheck()
         return RedirectResponse("./", 303)
 
-    routes = [Route("/", home)] + [Route(f"/{a}", act, methods=["POST"]) for a in ("code", "cancel", "disconnect", "check")]
+    routes = [Route("/", home)] + [Route(f"/{a}", act, methods=["POST"]) for a in ("code", "cancel", "disconnect", "check", "trust-code", "trust-cancel", "untrust")]
     return OnlyHomeAssistant(Starlette(routes=routes))
