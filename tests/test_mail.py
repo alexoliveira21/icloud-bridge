@@ -5,6 +5,7 @@ import email.utils
 import imaplib
 import os
 import ssl
+import time
 import uuid
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
@@ -13,7 +14,7 @@ import pytest
 from bridge import BridgeError
 from bridge import mail as mail_module
 from bridge.config import Settings
-from bridge.mail import Mail, _utf7_decode, _utf7_encode, extract, tidy
+from bridge.mail import Mail, _utf7_decode, _utf7_encode, extract, parse, tidy
 
 PORT = int(os.environ.get("TEST_IMAP_PORT", "31993"))
 PASSWORD = "abcd-efgh-ijkl-mnop"
@@ -173,6 +174,60 @@ def test_real_apple_password_is_never_sent(monkeypatch):
     monkeypatch.setattr(imaplib, "IMAP4_SSL", None)
     with pytest.raises(BridgeError, match="not an app-specific password"):
         Mail(Settings("sam@icloud.com", "Hunter2!")).check()
+
+
+STYLED = (
+    "<!DOCTYPE html><html><head><title>T</title><style>" + "".join(f".c{i}{{color:#fff;margin:0 auto}}\n" for i in range(600))
+    + "</style></head><body><p>The words a person sees come only after all that styling.</p></body></html>"
+)
+
+
+def parts(mark, *bodies):
+    out = "".join(f"--{mark}\r\nContent-Type: {kind}; charset=utf-8\r\n\r\n{text}\r\n" for kind, text in bodies)
+    return (out + f"--{mark}--\r\n").encode()
+
+
+@pytest.mark.parametrize(
+    "kind,body",
+    [
+        (b"multipart/alternative; boundary=_----x=_1/2", parts("_----x=_1/2", ("text/plain", "Hello from a careless sender, with a longer line."))),
+        (b"multipart/alternative", parts("b1", ("text/plain", "Hello from a careless sender, with a longer line."))),
+        (b"", parts("b1", ("text/plain", "Hello from a careless sender, with a longer line."))),
+        (b"text/plain", b"<!DOCTYPE html><html><style>.a{b:c}</style><p>Hello from a careless sender, with a longer line.</p></html>"),
+        (b"text/plain", b".a{color:red}\n@media only screen{.b{x:y}.c{z:w}}\nHello from a careless sender,&nbsp;with a longer line."),
+    ],
+)
+def test_careless_senders(kind, body):
+    raw = b"Subject: x\r\n" + (b"Content-Type: " + kind + b"\r\n" if kind else b"") + b"\r\n" + body
+    assert extract(parse(raw))[0] == "Hello from a careless sender, with a longer line."
+
+
+def test_unusual_text_stays_quick():
+    start = time.monotonic()
+    for text in ("a{" + ":" * 500_000, "@m{" + "a{b}" * 100_000, "{" * 500_000, "a{b:c}" * 100_000, "&" * 500_000):
+        extract(parse(b"\r\n" + text.encode()))
+    assert time.monotonic() - start < 5
+
+
+def test_ordinary_text_is_untouched():
+    text = "Totals {draft}: 3 < 5\nUse a{b:c} in the middle, as before."
+    assert extract(parse(b"\r\n" + text.encode()))[0] == text
+
+
+def test_preview_looks_past_heavy_styling(box):
+    conn = raw()
+    conn.login(box.settings.apple_id.split("@")[0], PASSWORD)
+    conn.create("Styled")
+    for subject in ("One", "Two"):
+        m = EmailMessage()
+        m["From"], m["Subject"] = "shop@example.com", subject
+        m.set_content(STYLED, subtype="html")
+        conn.append("Styled", "", imaplib.Time2Internaldate(time.time()), m.as_bytes())
+    conn.append("Styled", "", imaplib.Time2Internaldate(time.time()), message("Empty", "x@example.com", ""))
+    conn.logout()
+    found = {m["subject"]: m["preview"] for m in box.search("Styled")["mail"]}
+    assert found["One"] == found["Two"] == "The words a person sees come only after all that styling."
+    assert found["Empty"] == ""
 
 
 def test_folder_name_coding():

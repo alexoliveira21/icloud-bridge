@@ -8,15 +8,18 @@ import base64
 import binascii
 import datetime as dt
 import email
+import email.header
+import email.parser
 import email.policy
 import email.utils
+import html
 import imaplib
 import logging
 import re
 import ssl
 import threading
 import time
-from email.message import EmailMessage
+from email.message import Message
 from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 
@@ -30,6 +33,8 @@ PORT = 993
 APPLE_DOMAINS = ("icloud.com", "me.com", "mac.com")
 SUMMARY_HEADERS = "FROM TO CC SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING"
 PREVIEW_BYTES = 6000
+LONG_PREVIEW_BYTES = 64_000  # for mail whose styling fills the first part
+PREVIEW_ENOUGH = 40
 WHOLE_MESSAGE_LIMIT = 4_000_000
 LOGIN_COOLDOWN = 600
 SKIPPED_BY_ALL = ("trash", "deleted messages", "junk", "spam", "drafts")
@@ -127,7 +132,24 @@ def tidy(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
-def _decode(part: EmailMessage) -> str:
+def parse(raw: bytes) -> Message:
+    """A message split into its parts, also when its sender was careless about the rules.
+
+    This uses the older parser on purpose: the newer one gives up on part separators such as ----=_1/2 when the sender
+    left out the quotes, and then the whole mail looks empty.
+    """
+    message = email.message_from_bytes(raw, policy=email.policy.compat32)
+    if not message.is_multipart():
+        # Parts, but no usable word on what separates them. The first line shows it.
+        body = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[-1]
+        if m := re.match(rb"\s*--([^\r\n]{1,70})\r?\nContent-[A-Za-z-]+:", body):
+            mark = m[1].rstrip().replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+            again = b'Content-Type: multipart/mixed; boundary="' + mark + b'"\r\n\r\n' + body.lstrip()
+            message = email.message_from_bytes(again, policy=email.policy.compat32)
+    return message
+
+
+def _decode(part: Message) -> str:
     data = part.get_payload(decode=True) or b""
     for charset in (part.get_content_charset() or "utf-8", "utf-8"):
         try:
@@ -137,7 +159,37 @@ def _decode(part: EmailMessage) -> str:
     return data.decode("utf-8" if data.isascii() else "latin-1", "replace")
 
 
-def extract(message: EmailMessage) -> tuple[str, list[dict[str, str]], list[dict]]:
+def _from_html(text: str) -> tuple[str, list[dict[str, str]]]:
+    parser = _Text()
+    parser.feed(text)
+    parser.close()
+    return "".join(parser.out), parser.links
+
+
+LOOKS_LIKE_HTML = re.compile(r"\s*<(!doctype|html|head|body|style|table|div|meta|center)\b", re.I)
+LEADING_CSS = re.compile(r"\s*(?:@[a-z-]+[^{}<>]{0,300}\{(?:[^{}]{0,300}\{[^{}]*\})*\s*\}|[^{}<>\n]{1,300}\{\s{0,20}[a-z-]{1,40}\s?:[^{}]{0,5000}(?:\}|\Z))", re.I)
+
+
+def _from_plain(text: str) -> tuple[str, list[dict[str, str]]]:
+    """Some senders fill the plain version with leftovers of the HTML one."""
+    if LOOKS_LIKE_HTML.match(text):
+        return _from_html(text)
+    while m := LEADING_CSS.match(text):
+        text = text[m.end() :]
+    return html.unescape(text), []
+
+
+def _filename(part: Message) -> str | None:
+    name = part.get_filename()
+    if name and "=?" in name:
+        try:
+            name = str(email.header.make_header(email.header.decode_header(name)))
+        except (ValueError, LookupError):
+            pass
+    return name
+
+
+def extract(message: Message) -> tuple[str, list[dict[str, str]], list[dict]]:
     """The readable text, its links, and the attachments' names."""
     plain: list[str] = []
     rich: list[str] = []
@@ -147,25 +199,25 @@ def extract(message: EmailMessage) -> tuple[str, list[dict[str, str]], list[dict
         if part.is_multipart():
             continue
         kind = part.get_content_type()
-        name = part.get_filename()
+        name = _filename(part)
         if part.get_content_disposition() == "attachment" or (name and not kind.startswith("text/")):
             size = len(part.get_payload(decode=True) or b"")
             files.append({"name": tidy(str(name or "unnamed"))[:200], "type": kind, "bytes": size})
         elif kind == "text/plain":
-            plain.append(_decode(part))
+            text, found = _from_plain(_decode(part))
+            plain.append(text)
+            links += found
         elif kind == "text/html":
-            parser = _Text()
-            parser.feed(_decode(part))
-            parser.close()
-            rich.append("".join(parser.out))
-            links += parser.links
+            text, found = _from_html(_decode(part))
+            rich.append(text)
+            links += found
     body = tidy("\n\n".join(plain))
-    if len(body) < 40 and rich:  # some senders leave the plain version empty or as a stub
+    if len(body) < PREVIEW_ENOUGH and rich:  # some senders leave the plain version empty or as a stub
         body = tidy("\n\n".join(rich)) or body
     return body, links, files
 
 
-def _header(message: EmailMessage, name: str) -> str:
+def _header(message: Message, name: str) -> str:
     try:
         return tidy(str(message.get(name) or "")).replace("\n", " ")[:1000]
     except Exception:  # the parser can fail on badly broken headers, and one bad mail must not hide the rest
@@ -375,29 +427,18 @@ class Mail:
     def _summaries(self, conn, folder: str, validity: int, uids: list[int]) -> list[dict]:
         if not uids:
             return []
-        numbers = ",".join(map(str, uids))
-        query = f"UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS ({SUMMARY_HEADERS})]"
-        try:
-            data = self._ok(conn.uid("FETCH", numbers, f"({query} BODY.PEEK[TEXT]<0.{PREVIEW_BYTES}>)"))
-        except imaplib.IMAP4.abort:
-            raise
-        except (BridgeError, imaplib.IMAP4.error):  # no partial reads here: do without previews
-            data = self._ok(conn.uid("FETCH", numbers, f"({query})"))
+        found = self._fetch_starts(conn, uids, PREVIEW_BYTES)
+        # Heavy styling can fill the first part. Only those mails are worth a longer look.
+        short = [uid for uid, (_, _, text) in found.items() if len(text) < PREVIEW_ENOUGH]
+        if short:
+            found |= self._fetch_starts(conn, short, LONG_PREVIEW_BYTES)
         items = []
-        for info, head, body in _replies(data):
-            uid = re.search(rb"UID (\d+)", info)
-            if not uid:
-                continue
-            message = email.message_from_bytes(head.rstrip(b"\r\n") + b"\r\n\r\n" + body, policy=email.policy.default)
-            try:
-                preview = extract(message)[0]
-            except Exception:
-                preview = ""
+        for uid, (info, message, preview) in found.items():
             when = self._when(info)
             flags = (re.search(rb"FLAGS \(([^)]*)\)", info) or [b"", b""])[1].lower()
             items.append(
                 {
-                    "id": f"{validity}.{int(uid[1])}.{base64.urlsafe_b64encode(folder.encode()).decode().rstrip('=')}",
+                    "id": f"{validity}.{uid}.{base64.urlsafe_b64encode(folder.encode()).decode().rstrip('=')}",
                     "folder": folder,
                     "from": _header(message, "From"),
                     "to": _header(message, "To")[:300],
@@ -410,6 +451,29 @@ class Mail:
                 }
             )
         return items
+
+    def _fetch_starts(self, conn, uids: list[int], size: int) -> dict[int, tuple[bytes, Message, str]]:
+        """For each mail: its status line, its headers, and the text in its first `size` bytes."""
+        numbers = ",".join(map(str, uids))
+        query = f"UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS ({SUMMARY_HEADERS})]"
+        try:
+            data = self._ok(conn.uid("FETCH", numbers, f"({query} BODY.PEEK[TEXT]<0.{size}>)"))
+        except imaplib.IMAP4.abort:
+            raise
+        except (BridgeError, imaplib.IMAP4.error):  # no partial reads here: do without previews
+            data = self._ok(conn.uid("FETCH", numbers, f"({query})"))
+        result = {}
+        for info, head, body in _replies(data):
+            uid = re.search(rb"UID (\d+)", info)
+            if not uid:
+                continue
+            head = head.rstrip(b"\r\n") + b"\r\n\r\n"
+            try:
+                text = extract(parse(head + body))[0]
+            except Exception:  # one badly broken mail must not hide the rest
+                text = ""
+            result[int(uid[1])] = (info, email.message_from_bytes(head, policy=email.policy.default), text)
+        return result
 
     # Read
 
@@ -437,8 +501,8 @@ class Mail:
             return name, info, size, raw
 
         name, info, size, raw = self._run(work)
-        message = email.message_from_bytes(raw, policy=email.policy.default)
-        body, found, files = extract(message)
+        message = email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(raw)
+        body, found, files = extract(parse(raw))
         flags = (re.search(rb"FLAGS \(([^)]*)\)", info) or [b"", b""])[1].lower()
         offset, max_chars = max(0, offset), max(500, min(max_chars, 50_000))
         result = {
